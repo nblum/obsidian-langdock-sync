@@ -1,6 +1,6 @@
 import { Modal, PluginSettingTab, requireApiVersion, Setting } from "obsidian";
 import type { App, SettingDefinitionRender } from "obsidian";
-import { isLangdockId, isVisiblePath, syncIntervals } from "./config.ts";
+import { hasClassificationApproval, isLangdockId, isVisiblePath, syncIntervals } from "./config.ts";
 import type { FolderMapping } from "./config.ts";
 import { supportedAttachmentExtensions } from "./file-formats.ts";
 import { renderAbout } from "./help.ts";
@@ -60,6 +60,7 @@ function contentRow(render: (container: HTMLElement) => void): SettingsRow {
 export class LangdockSettingTab extends PluginSettingTab {
   private targets: Folder[] = [];
   private statusEl?: HTMLElement;
+  private syncLogEl?: HTMLElement;
   private connectionMessage: { key: TranslationKey; tone: StatusMessage["tone"]; variables?: Issue["variables"] } | null = null;
   private request = 0;
   private open = false;
@@ -159,6 +160,7 @@ export class LangdockSettingTab extends PluginSettingTab {
         renderMessage(container, { text: t(key, variables), tone }).setAttribute("role", "status");
       })] : []),
       ...this.folderDefinitions(t),
+      ...this.excludedFolderDefinitions(t),
       ...this.propertyDefinitions(t),
       {
         name: t("settings.attachmentExtensions"),
@@ -252,6 +254,11 @@ export class LangdockSettingTab extends PluginSettingTab {
         this.statusEl = container.createDiv({ cls: "langdock-sync-status", attr: { role: "status" } });
         this.renderStatus();
       }),
+      heading(t("syncLog.heading")),
+      contentRow((container) => {
+        this.syncLogEl = container.createDiv({ cls: "langdock-sync-log" });
+        this.renderSyncLog();
+      }),
     ];
   }
 
@@ -271,11 +278,12 @@ export class LangdockSettingTab extends PluginSettingTab {
   }
 
   private syncDisabledReason(): TranslationKey | undefined {
-    const { folderMappings } = this.plugin.config;
+    const { folderMappings, propertyFilters } = this.plugin.config;
     if (this.changingKey) return "settings.keySaving";
     if (!this.plugin.hasApiKey()) return "errors.keyMissing";
     if (!folderMappings.length) return "errors.folderRequired";
     if (folderMappings.some(({ folderId }) => !isLangdockId(folderId))) return "errors.targetRequired";
+    if (!hasClassificationApproval(propertyFilters)) return "errors.classificationRequired";
     return undefined;
   }
 
@@ -349,6 +357,37 @@ export class LangdockSettingTab extends PluginSettingTab {
   private changeMappings(folderMappings: FolderMapping[]): void {
     if (this.connectionMessage?.key === "status.connectionSuccess") this.connectionMessage = null;
     void this.change({ folderMappings });
+  }
+
+  private excludedFolderDefinitions(t: Translator): SettingsRow[] {
+    const { excludedFolders } = this.plugin.config;
+    return [
+      heading(t("settings.excludedFolders")),
+      {
+        name: t("settings.addFolderExclusion"),
+        desc: t("settings.excludedFoldersHelp"),
+        render: (setting) => {
+          const folders = this.availableFolders().filter((path) => path !== "/" && !excludedFolders.includes(path));
+          setting.addDropdown((dropdown) => {
+            dropdown.selectEl.setAttribute("aria-label", t("settings.addFolderExclusion"));
+            dropdown.addOption("", t("settings.selectFolder"));
+            for (const path of folders) dropdown.addOption(path, path);
+            dropdown.setDisabled(this.changingKey || !folders.length).onChange((path) => {
+              if (path) this.plugin.changeFolderExclusions([path], true);
+            });
+          });
+        },
+      },
+      ...excludedFolders.map((path): SettingsRow => ({
+        name: "",
+        searchable: false,
+        render: (setting) => {
+          setting.setName(path).addExtraButton((button) => button.setIcon("x")
+            .setTooltip(t("settings.removeFolderExclusion", { path }))
+            .setDisabled(this.changingKey).onClick(() => this.plugin.changeFolderExclusions([path], false)));
+        },
+      })),
+    ];
   }
 
   private propertyDefinitions(t: Translator): SettingsRow[] {
@@ -433,6 +472,11 @@ export class LangdockSettingTab extends PluginSettingTab {
     this.request++;
     if (this.connectionMessage?.key === "status.connecting") this.connectionMessage = null;
     delete this.statusEl;
+    delete this.syncLogEl;
+  }
+
+  scrollToSyncStatus(): void {
+    this.statusEl?.scrollIntoView({ block: "start" });
   }
 
   renderStatus(): void {
@@ -447,6 +491,32 @@ export class LangdockSettingTab extends PluginSettingTab {
     });
     const error = this.plugin.syncErrorText();
     if (error) renderMessage(this.statusEl, { text: error, tone: "error" });
+  }
+
+  renderSyncLog(): void {
+    if (!this.syncLogEl) return;
+    const { syncLog, translate: t } = this.plugin;
+    const wasOpen = this.syncLogEl.querySelector("details")?.open ?? false;
+    this.syncLogEl.empty();
+    if (!syncLog.length) {
+      this.syncLogEl.createEl("p", { text: t("syncLog.empty") });
+      return;
+    }
+
+    const details = this.syncLogEl.createEl("details");
+    details.open = wasOpen;
+    details.createEl("summary", { text: t("syncLog.failures", { count: syncLog.length }) });
+    const list = details.createEl("ul", { cls: "langdock-sync-log-list" });
+    for (const entry of syncLog) {
+      const item = list.createEl("li");
+      const meta = item.createDiv({ cls: "langdock-sync-log-meta" });
+      meta.createEl("time", {
+        text: this.plugin.formatSyncTime(entry.completedAt),
+        attr: { datetime: entry.completedAt },
+      });
+      meta.createSpan({ text: entry.kind === "file" ? t("syncLog.file", { path: entry.path }) : t(`syncLog.${entry.kind}`) });
+      renderMessage(item, { text: entry.issues.map((issue) => formatIssue(t, issue)).join("\n"), tone: "error" });
+    }
   }
 
   private async change(next: Parameters<LangdockSyncPlugin["updateSettings"]>[0]): Promise<void> {

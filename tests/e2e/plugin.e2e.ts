@@ -5,6 +5,7 @@ import type { RequestEntry } from "./mock-client.ts";
 import { closeSettings, openSettings, waitFor, waitForSettings } from "./obsidian-settings.ts";
 
 const pluginId = "langdock-sync";
+const noteButtonSelector = ".workspace-leaf.mod-active .view-action.langdock-sync-note-action";
 const folderPicker = 'select[aria-label="Ordner zur Synchronisierung"]:not([aria-hidden="true"])';
 const targetPicker = (path: string) => `select[aria-label="Wissensdatenbank für ${path}"]:not([aria-hidden="true"])`;
 const rootTarget = "Gesamter Vault (/)";
@@ -46,7 +47,9 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
     await control({ reset: true });
     await browser.reloadObsidian({ vault: "tests/e2e/vault", plugins: [] });
     await obsidianPage.write(".obsidian/plugins/langdock-sync/data.json", JSON.stringify({
-      folderMappings: [{ path: "/", folderId: "writer" }], propertyFilters: [], language: "de", introductionSeen: true,
+      folderMappings: [{ path: "/", folderId: "writer" }],
+      propertyFilters: [{ property: "classification", value: "public" }, { property: "classification", value: "internal" }],
+      language: "de", introductionSeen: true,
       targetNames: { writer: "Test-Wissensdatenbank" },
     }));
     await browser.executeObsidian(({ app }) => {
@@ -211,7 +214,7 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
       if (!file) throw new Error("The test note is missing");
       await app.workspace.getLeaf(false).openFile(file);
     }, inherited);
-    const button = $(".view-action.langdock-sync-note-action");
+    const button = $(noteButtonSelector);
     await expect(button).toHaveAttribute("data-state", "unsynced");
     await button.click();
     const modal = $(".langdock-sync-note-dialog");
@@ -359,15 +362,15 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
     expect((await state()).requests).toHaveLength(0);
   });
 
-  it("requires a folder and applies the default and edited property filters", async () => {
+  it("requires a folder and explicit classification filters before syncing", async () => {
     const publicPath = "Share/Sub/Public.md";
-    const internalPath = "Share/Internal.md";
+    const customerPath = "Share/Customer.md";
     const outsidePath = "Shared/Outside.md";
-    const publicNote = approved("public", "In scope by default");
-    const internalNote = "---\nclassification: internal\naudience: [ops, team]\n---\nInternal\n";
+    const publicNote = approved("public", "Explicitly approved");
+    const customerNote = "---\nclassification: customer\naudience: [ops, team]\n---\nCustomer\n";
     const outsideNote = approved("public", "Similar prefix outside the selected folder");
     await obsidianPage.write(publicPath, publicNote);
-    await obsidianPage.write(internalPath, internalNote);
+    await obsidianPage.write(customerPath, customerNote);
     await obsidianPage.write(outsidePath, outsideNote);
     await browser.executeObsidian(async ({ plugins }) => {
       await plugins.langdockSync.saveData({ folderId: "writer", automatic: true, language: "de", introductionSeen: true });
@@ -381,7 +384,7 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
     await expect($(".langdock-sync-status .langdock-sync-message--error"))
       .toHaveText(expect.stringContaining("mindestens einen Ordner"));
     const headings = await browser.execute(() =>
-      Array.from(document.querySelectorAll(".setting-item-heading + .langdock-sync-content-row"), (row) => ({
+      Array.from(document.querySelectorAll(".setting-item-heading + .langdock-sync-content-row:has(.langdock-sync-help)"), (row) => ({
         title: row.previousElementSibling?.querySelector(".setting-item-name")?.textContent,
         text: row.querySelector(".langdock-sync-help")?.textContent,
       })));
@@ -391,7 +394,7 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
     ]);
     await expect($(".langdock-sync-help strong"))
       .toHaveText("Gleiche Eigenschaft: ODER. Unterschiedliche Eigenschaften: UND.");
-    await expect($(".setting-item-name=classification = public")).toExist();
+    await expect($(".setting-item-name=classification = public")).not.toExist();
     await expect($('.langdock-sync-help a[href="https://github.com/nblum/obsidian-classificator"]')).toExist();
     await $("button=Wissensdatenbanken laden").click();
     await $(folderPicker).selectByAttribute("value", "Share");
@@ -399,9 +402,47 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
     await expect($(`${target} option[value="writer"]`)).toExist();
     await $(target).selectByAttribute("value", "writer");
     await expect($(target)).toHaveValue("writer");
+    await expect($("button=Jetzt synchronisieren")).toBeDisabled();
+    await expect($("button=Vorschau")).toBeDisabled();
+    await closeSettings(mainWindow);
+    const approvalRequired = "Gib unter „Eigenschaften verwalten“ mindestens eine Klassifizierung frei.";
+    expect((await syncNow()).issue).toBe(approvalRequired);
+    await browser.executeObsidianCommand("langdock-sync:preview-sync");
+    await expect($(".langdock-sync-preview [role=alert]")).toHaveText(approvalRequired);
+    await browser.keys("Escape");
+
+    mainWindow = await openSettings();
+    await $('input[aria-label="YAML-Eigenschaft"]').setValue("classification");
+    await $('input[aria-label="Erlaubter YAML-Wert"]').setValue("public");
+    await $("button=Filter hinzufügen").click();
+    await expect($(".setting-item-name=classification = public")).toExist();
     await closeSettings(mainWindow);
     expect((await syncNow()).issue).toBeNull();
     expect((await state()).files.map(({ name }) => name)).toEqual([legacy("expected", publicPath, publicNote).name]);
+
+    await browser.executeObsidian(async ({ app }, path) => {
+      const file = app.vault.getFileByPath(path);
+      if (!file) throw new Error("The test note is missing");
+      await app.workspace.getLeaf(false).openFile(file);
+    }, customerPath);
+    const noteButton = () => $(noteButtonSelector);
+    const noteIssue = () => $(".langdock-sync-note-dialog .langdock-sync-note-issue");
+    await expect(noteButton()).toHaveAttribute("data-state", "ineligible");
+    await expect(noteButton()).toHaveText("Sync");
+    expect((await noteButton().getCSSProperty("text-decoration-line")).value).toBe("line-through");
+    await noteButton().waitForClickable();
+    await noteButton().click();
+    await expect(noteIssue()).toHaveText("Die Klassifizierung customer ist in den Langdock-Sync-Einstellungen nicht freigegeben.");
+    await expect($(".langdock-sync-note-dialog").$("button=Jetzt synchronisieren")).toBeDisabled();
+    await browser.keys("Escape");
+
+    mainWindow = await openSettings();
+    await $('input[aria-label="YAML-Eigenschaft"]').setValue("classification");
+    await $('input[aria-label="Erlaubter YAML-Wert"]').setValue("customer");
+    await $("button=Filter hinzufügen").click();
+    await expect($(".setting-item-name=classification = customer")).toExist();
+    await closeSettings(mainWindow);
+    await expect(noteButton()).toHaveAttribute("data-state", "unsynced");
 
     mainWindow = await openSettings();
     await $('input[aria-label="YAML-Eigenschaft"]').setValue("audience");
@@ -413,7 +454,102 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
     await closeSettings(mainWindow);
 
     expect((await syncNow()).issue).toBeNull();
-    expect((await state()).files.map(({ name }) => name)).toEqual([legacy("expected", internalPath, internalNote).name]);
+    expect((await state()).files.map(({ name }) => name)).toEqual([legacy("expected", customerPath, customerNote).name]);
+
+    const classifyOpenNote = async (label: string) => {
+      await browser.executeObsidian(async ({ app }, path, label) => {
+        const file = app.vault.getFileByPath(path);
+        if (!file) throw new Error("The test note is missing");
+        await app.fileManager.processFrontMatter(file, (properties: Record<string, unknown>) => {
+          properties.classification = label;
+        });
+      }, customerPath, label);
+    };
+    await classifyOpenNote("unclassified");
+    await expect(noteButton()).toHaveAttribute("data-state", "ineligible");
+    await noteButton().waitForClickable();
+    await noteButton().click();
+    await expect(noteIssue()).toHaveText("Der Notiz fehlt eine gültige Klassifizierung in den YAML-Eigenschaften.");
+    await browser.keys("Escape");
+    await classifyOpenNote("customer");
+    await expect(noteButton()).toHaveAttribute("data-state", expect.stringMatching(/^(outdated|synced)$/u));
+
+    mainWindow = await openSettings();
+    await $('[aria-label="Filter entfernen (classification = customer)"]').click();
+    await expect($("button=Jetzt synchronisieren")).toBeDisabled();
+    await closeSettings(mainWindow);
+    await expect(noteButton()).toHaveAttribute("data-state", "ineligible");
+    const before = await state();
+    expect((await syncNow()).issue).toBe(approvalRequired);
+    expect(await state()).toEqual(before);
+  });
+
+  it("applies folder exclusions from the context menu and settings to open files and sync", async () => {
+    const path = "Private/Nested/Note.md";
+    const keptPath = "Private Notes/Keep.md";
+    const note = approved("public", "Folder exclusion test");
+    await browser.executeObsidian(async ({ app, plugins }, path, keptPath, note, pdf) => {
+      await app.vault.createFolder("Private/Nested");
+      await app.vault.createFolder("Private Notes");
+      const file = await app.vault.create(path, note);
+      await app.vault.create(keptPath, note);
+      await app.vault.create("Private/Nested/_meta.md", "---\nattachment-classifications:\n  guide.pdf: public\n---\n");
+      await app.vault.createBinary("Private/Nested/guide.pdf", new TextEncoder().encode(pdf).buffer);
+      await plugins.langdockSync.updateSettings({
+        folderMappings: [{ path: "/", folderId: "writer" }, { path: "Private/Nested", folderId: "team" }],
+        attachmentExtensions: "pdf",
+      });
+      await app.workspace.getLeaf(false).openFile(file);
+    }, path, keptPath, note, blankPdf());
+    expect((await syncNow()).issue).toBeNull();
+    expect((await state()).files).toHaveLength(3);
+
+    const noteButton = () => $(noteButtonSelector);
+    await expect(noteButton()).toHaveAttribute("data-state", "synced");
+    await $('.nav-folder-title[data-path="Private"]').click({ button: "right" });
+    await $(".menu-item-title=Von Langdock Sync ausschließen").click();
+    await browser.executeObsidian(({ app, obsidian }, path) => {
+      const leaf = app.workspace.getLeavesOfType("markdown").find(({ view }) =>
+        view instanceof obsidian.MarkdownView && view.file?.path === path);
+      if (!leaf) throw new Error("The excluded note view is missing");
+      app.workspace.setActiveLeaf(leaf, { focus: true });
+    }, path);
+    await expect(noteButton()).toHaveAttribute("data-state", "ineligible");
+    await noteButton().waitForClickable();
+    await noteButton().click();
+    await expect($(".langdock-sync-note-issue")).toHaveText("Der Ordner Private ist von Langdock Sync ausgeschlossen.");
+    await browser.keys("Escape");
+
+    const mainWindow = await openSettings();
+    const exclusionPicker = () => $('select[aria-label="Ordner ausschließen"]:not([aria-hidden="true"])');
+    const removeExclusion = (path: string) => $(`[aria-label="Ausschluss für ${path} aufheben"]`);
+    await expect(removeExclusion("Private")).toBeDisplayed();
+    await exclusionPicker().selectByAttribute("value", "Private Notes");
+    await expect(removeExclusion("Private Notes")).toBeDisplayed();
+    await removeExclusion("Private Notes").click();
+    await expect(removeExclusion("Private Notes")).not.toExist();
+    await closeSettings(mainWindow);
+
+    await browser.executeObsidianCommand("langdock-sync:preview-sync");
+    const preview = $(".langdock-sync-preview");
+    await expect(preview.$("ul")).toHaveText(expect.stringContaining("Löschen · Note--obsidian-"));
+    await expect(preview.$("ul")).toHaveText(expect.stringContaining("Löschen · guide--obsidian-"));
+    expect(await preview.$$("li")).toHaveLength(2);
+    await browser.keys("Escape");
+
+    expect((await syncNow()).issue).toBeNull();
+    expect((await state()).files.map(({ name }) => name)).toEqual([legacy("kept", keptPath, note).name]);
+    await browser.executeObsidian(async ({ app }) => {
+      const folder = app.vault.getFolderByPath("Private");
+      if (!folder) throw new Error("The excluded folder is missing");
+      await app.fileManager.renameFile(folder, "Renamed");
+    });
+    await waitFor(async () => browser.executeObsidian(async ({ plugins }) => {
+      const data = await plugins.langdockSync.loadData() as { excludedFolders?: string[] };
+      return data.excludedFolders?.join(",") === "Renamed";
+    }), "The folder exclusion did not follow the rename");
+    expect((await syncNow()).issue).toBeNull();
+    expect((await state()).files.map(({ name }) => name)).toEqual([legacy("kept", keptPath, note).name]);
   });
 
   it("switches languages without losing the current sync error and follows the Obsidian language in Auto", async () => {
@@ -495,7 +631,6 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
       await app.workspace.getLeaf(false).openFile(file);
     }, path, original, other);
 
-    const noteButtonSelector = ".view-action.langdock-sync-note-action";
     const noteButton = () => $(noteButtonSelector);
     const overlay = () => $(".langdock-sync-note-dialog");
     const overlayStatus = () => overlay().$(".langdock-sync-note-status");
@@ -531,7 +666,7 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
       badge.addClass("classificator-badge--header");
       badge.parentElement?.append(badge);
     });
-    const besideClassificator = () => $(`.classificator-badge--header + ${noteButtonSelector}`);
+    const besideClassificator = () => $(".workspace-leaf.mod-active .classificator-badge--header + .langdock-sync-note-action");
     await expect(besideClassificator()).toBeDisplayed();
 
     const toggleNoteButton = async () => {
@@ -593,9 +728,15 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
         await app.workspace.getLeaf(false).openFile(file);
       }, path);
     };
-    for (const excluded of ["Outside.md", "Knowledge/Excluded.md"]) {
+    for (const [excluded, reason] of [
+      ["Outside.md", "Die Datei liegt außerhalb der konfigurierten Sync-Ordner."],
+      ["Knowledge/Excluded.md", "Die Eigenschaft langdock_sync deaktiviert den Abgleich oder enthält einen ungültigen Wert."],
+    ] as const) {
       await openNote(excluded);
-      await expect(noteButton()).not.toExist();
+      await expect(noteButton()).toHaveAttribute("data-state", "ineligible");
+      await noteButton().click();
+      await expect(overlay().$(".langdock-sync-note-issue")).toHaveText(reason);
+      await browser.keys("Escape");
     }
     await openNote(path);
     await expect(noteButton()).toBeDisplayed();
@@ -622,8 +763,11 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
       await app.workspace.getLeaf(false).openFile(file);
     }, path, pdf, metadataPath);
 
-    const fileButton = () => $('.workspace-leaf-content[data-type="pdf"] .langdock-sync-note-action');
-    await expect(fileButton()).not.toExist();
+    const fileButton = () => $('.workspace-leaf.mod-active .workspace-leaf-content[data-type="pdf"] .langdock-sync-note-action');
+    await expect(fileButton()).toHaveAttribute("data-state", "ineligible");
+    await fileButton().click();
+    await expect($(".langdock-sync-note-issue")).toHaveText("Die Dateiendung .pdf ist in den Einstellungen deaktiviert.");
+    await browser.keys("Escape");
     let mainWindow = await openSettings();
     const extensions = () => $('[role="group"][aria-label="Dateiendungen für Anhänge"]');
     const option = (value: string) => extensions().$(`input[type="checkbox"][value="${value}"]`);
@@ -682,7 +826,7 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
       if (!metadata) throw new Error("The folder metadata is missing");
       await app.vault.modify(metadata, "---\nclassification: public\nattachment-classifications:\n  Guide.PDF: internal\n---\n");
     }, metadataPath);
-    await expect(fileButton()).not.toExist();
+    await expect(fileButton()).toHaveAttribute("data-state", "ineligible");
     await waitFor(async () => (await state()).files.length === 0, "Reclassification did not remove the managed PDF");
     expect(mutations((await state()).requests).map(({ method }) => method)).toEqual(["POST", "DELETE"]);
   });
@@ -873,6 +1017,81 @@ describe("Langdock Sync in an isolated Obsidian vault", () => {
     const result = await state();
     expect(result.files.map(({ id }) => id).sort()).toEqual(["pending", "upload-1"]);
     expect(mutations(result.requests).map(({ method }) => method)).toEqual(["POST"]);
+  });
+
+  it("links repeated failures to sync status and keeps a log after recovery and restart", async () => {
+    const path = "Index failure.md";
+    await obsidianPage.write(path, approved("public", "Unable to index this note"));
+    await control({ nextStatus: "EXTRACTION_FAILED" });
+    await browser.executeObsidian(async ({ plugins }) => {
+      await plugins.langdockSync.updateSettings({ automatic: true });
+    });
+
+    const notice = () => $(".langdock-sync-failure-notice");
+    const error = "Index failure.md: Langdock konnte die Datei nicht indexieren (EXTRACTION_FAILED).";
+    await waitFor(async () => {
+      const { busy, issue } = await readStatus();
+      return !busy && issue === error;
+    }, "The first sync did not report the indexing failure");
+    await expect(notice()).not.toExist();
+
+    await control({ nextStatus: "EXTRACTION_FAILED" });
+    await browser.reloadObsidian({ plugins: [pluginId] });
+    await waitFor(async () => (await state()).files.some(({ id, syncStatus }) =>
+      id === "upload-2" && syncStatus === "EXTRACTION_FAILED"), "The automatic retry did not upload the failed version");
+    await expect(notice().$('[role="alert"]')).toHaveText("Langdock Sync · Der Abgleich ist wiederholt fehlgeschlagen.");
+    const mainWindow = await browser.getWindowHandle();
+    await notice().$("a=Einstellungen öffnen").click();
+    await waitForSettings(mainWindow);
+    const syncError = () => $(".langdock-sync-status .langdock-sync-message--error");
+    await expect(syncError()).toHaveText(error);
+    await expect(syncError()).toBeDisplayedInViewport();
+
+    await $("button=Verbindung testen").click();
+    await expect($(".langdock-sync-message--success=Verbindung erfolgreich.")).toBeDisplayed();
+    await expect(syncError()).toHaveText(error);
+    await closeSettings(mainWindow);
+    await expect(notice()).toBeDisplayed();
+
+    await control({ nextStatus: "EXTRACTION_FAILED" });
+    expect((await syncNow()).issue).toBe(error);
+    expect(await $$(".langdock-sync-failure-notice")).toHaveLength(1);
+
+    expect((await syncNow()).issue).toBeNull();
+    await expect(notice()).not.toExist();
+
+    await control({ offline: true });
+    expect((await syncNow()).issue).toContain("HTTP 503");
+    await expect(notice()).not.toExist();
+    expect((await syncNow()).issue).toContain("HTTP 503");
+    await expect(notice()).toBeDisplayed();
+
+    const fileFailure = await browser.executeObsidian(async ({ plugins }, path) => {
+      try {
+        await plugins.langdockSync.syncFile(path);
+      } catch (error) {
+        return error instanceof Error ? error.message : "";
+      }
+      return "";
+    }, path);
+    expect(fileFailure).toContain("HTTP 503");
+
+    await control({ offline: false });
+    expect((await syncNow()).issue).toBeNull();
+    await browser.reloadObsidian({ plugins: [pluginId] });
+    const logWindow = await openSettings();
+    await expect(syncError()).not.toExist();
+    const log = () => $(".langdock-sync-log");
+    await expect(log().$("summary")).toHaveText("Fehlgeschlagene Abgleiche (6)");
+    await log().$("summary").click();
+    const latest = () => log().$("li:first-child");
+    await expect(latest().$("time")).toHaveAttribute("datetime", expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u));
+    await expect(latest()).toHaveText(expect.stringContaining(`Dateiabgleich · ${path}`));
+    await expect(latest().$(".langdock-sync-message--error")).toHaveText("Langdock-Anfrage fehlgeschlagen (GET, HTTP 503).");
+    await expect(log().$("ul")).toHaveText(expect.stringContaining(error));
+    await expect(log().$("ul")).toHaveText(expect.stringContaining("Automatischer Abgleich"));
+    await expect(log().$("ul")).toHaveText(expect.stringContaining("Manueller Abgleich"));
+    await closeSettings(logWindow);
   });
 
   it("debounces rapid vault modifications into the most recent content", async () => {

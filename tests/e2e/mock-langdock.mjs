@@ -114,7 +114,7 @@ export async function prepareMockLangdock() {
         const { name, syncStatus } = files.get(id);
         entry.syncStatus = syncStatus;
         const result = { id, name, syncStatus };
-        if (syncStatus.endsWith("_FAILED")) return send(200, { status: "error", result });
+        if (syncStatus.endsWith("_FAILED")) return send(422, { status: "error", message: syncStatus, result });
         return success(result);
       }
       if (method === "DELETE") {

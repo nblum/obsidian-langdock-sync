@@ -25,6 +25,32 @@
   --langdock-message-accent: var(--color-red);
 }
 
+.langdock-sync-failure-notice-title {
+  display: block;
+  margin-block-end: var(--size-4-1);
+  color: var(--text-error);
+}
+
+.langdock-sync-log summary {
+  cursor: pointer;
+}
+
+.langdock-sync-log-list {
+  max-block-size: 24rem;
+  overflow: auto;
+  padding-inline-start: 0;
+  list-style: none;
+}
+
+.langdock-sync-log-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--size-4-1) var(--size-4-3);
+  color: var(--text-muted);
+  font-size: var(--font-ui-small);
+  overflow-wrap: anywhere;
+}
+
 .langdock-sync-preview-progress {
   display: block;
   width: 100%;
@@ -171,6 +197,10 @@
 .view-action.langdock-sync-note-action::before {
   display: inline-block;
   margin-inline-end: var(--size-4-1);
+}
+
+.view-action.langdock-sync-note-action[data-state="ineligible"] {
+  text-decoration: line-through;
 }
 
 .view-action.langdock-sync-note-action:hover,

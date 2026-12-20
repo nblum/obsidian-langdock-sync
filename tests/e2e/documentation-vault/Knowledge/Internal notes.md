@@ -3,4 +3,4 @@ classification: internal
 ---
 # Internal notes
 
-This example stays outside the default public filter.
+This example stays outside the configured public filter.

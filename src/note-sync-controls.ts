@@ -1,4 +1,4 @@
-import { ButtonComponent, EditableFileView, Modal, setTooltip } from "obsidian";
+import { ButtonComponent, FileView, Modal, setTooltip } from "obsidian";
 import { findFolderMapping, isLangdockId } from "./config.ts";
 import { formatIssue, issueFromError } from "./i18n.ts";
 import type { Issue } from "./i18n.ts";
@@ -66,11 +66,12 @@ class NoteSyncModal extends Modal {
       this.uploadTimeEl.dateTime = new Date(uploadedAt).toISOString();
       this.uploadTimeEl.setText(t("noteSync.uploadedAt", { time: this.plugin.formatSyncTime(uploadedAt) }));
     }
-    const detail = this.actionIssue ?? issue;
+    const detail = state === "ineligible" ? issue : this.actionIssue ?? issue;
     this.issueEl.setText(detail ? formatIssue(t, detail) : "");
     this.issueEl.hidden = !detail || syncing;
     this.action.setButtonText(t("commands.syncNow")).setDisabled(syncing || state === "checking" || state === "ineligible"
-      || !isLangdockId(findFolderMapping(this.path, config.folderMappings)?.folderId) || !this.plugin.hasApiKey());
+      || !isLangdockId(findFolderMapping(this.path, config.folderMappings, config.excludedFolders)?.folderId)
+      || !this.plugin.hasApiKey());
   }
 
   override onClose(): void {
@@ -85,7 +86,7 @@ interface NoteButton {
 }
 
 export class NoteSyncControls {
-  private readonly buttons = new Map<EditableFileView, NoteButton>();
+  private readonly buttons = new Map<FileView, NoteButton>();
   private readonly syncing = new Set<string>();
   private readonly remote = new Map<string, Promise<RemoteInventory>>();
   private dialog?: NoteSyncModal;
@@ -122,32 +123,42 @@ export class NoteSyncControls {
 
   private async update(generation: number): Promise<void> {
     const settings = this.plugin.config;
-    const views = new Map<EditableFileView, string>();
+    const views = new Map<FileView, string>();
     this.plugin.app.workspace.iterateAllLeaves(({ view }) => {
-      if (view instanceof EditableFileView && view.file) views.set(view, view.file.path);
+      if (view instanceof FileView && view.file) views.set(view, view.file.path);
     });
     const dialog = this.dialog;
     const paths = new Set(views.values());
     if (dialog) paths.add(dialog.path);
     const files = new Map<string, { file: SyncFile; folderId: string }>();
+    const blocked = new Map<string, NoteStatus>();
     for (const path of paths) {
-      const routed = await this.plugin.readEligibleFile(path, settings).catch(() => null);
+      const routed = await this.plugin.checkFileEligibility(path, settings).catch(issueFromError);
       if (this.generation !== generation) return;
-      if (routed) files.set(path, routed);
+      if ("key" in routed) blocked.set(path, { state: "ineligible", issue: routed });
+      else files.set(path, routed);
     }
 
     for (const [view, control] of this.buttons) {
-      if (views.get(view) === control.path && files.get(control.path) && view.containerEl.contains(control.button)) continue;
+      if (views.get(view) === control.path && view.containerEl.contains(control.button)) continue;
       this.removeButton(view);
     }
     for (const [view, path] of views) {
-      const routed = files.get(path);
-      if (!routed || view.file?.path !== path) continue;
+      if (view.file?.path !== path) continue;
       const control = this.buttons.get(view) ?? this.addButton(view, path);
-      if (!this.remote.has(routed.folderId) || !control.button.dataset.state) this.renderButton(control.button, "checking");
+      const ineligible = blocked.get(path);
+      if (ineligible) this.renderButton(control.button, ineligible.state);
+      else {
+        const routed = files.get(path);
+        if (routed && (!this.remote.has(routed.folderId) || !control.button.dataset.state
+          || control.button.dataset.state === "ineligible")) this.renderButton(control.button, "checking");
+      }
     }
 
-    if (dialog === this.dialog && dialog && !files.get(dialog.path)) dialog.render({ state: "ineligible" }, this.syncing.has(dialog.path));
+    if (dialog === this.dialog && dialog) {
+      const status = blocked.get(dialog.path);
+      if (status) dialog.render(status, this.syncing.has(dialog.path));
+    }
     if (!files.size) return;
     const statuses = new Map(await Promise.all([...files].map(async ([path, { file, folderId }]) => {
       let remote = this.remote.get(folderId);
@@ -170,9 +181,9 @@ export class NoteSyncControls {
     }
   }
 
-  private addButton(view: EditableFileView, path: string): NoteButton {
+  private addButton(view: FileView, path: string): NoteButton {
     const button = view.addAction("refresh-cw", this.plugin.translate("noteSync.title"), () => {
-      if (view.file?.path === path) this.open(path);
+      if (view.file) this.open(view.file.path);
     });
     button.addClass("langdock-sync-note-action", "langdock-sync-note-status");
     button.setAttribute("aria-haspopup", "dialog");
@@ -194,7 +205,7 @@ export class NoteSyncControls {
     return control;
   }
 
-  private removeButton(view: EditableFileView): void {
+  private removeButton(view: FileView): void {
     const control = this.buttons.get(view);
     if (!control) return;
     control.observer.disconnect();
@@ -203,8 +214,10 @@ export class NoteSyncControls {
   }
 
   private renderButton(button: HTMLElement, state: NoteState): void {
-    const label = this.plugin.translate(`noteSync.${state}`);
-    const description = this.plugin.translate("notice.prefix", { message: label });
+    const t = this.plugin.translate;
+    const status = t(`noteSync.${state}`);
+    const label = state === "ineligible" ? t("noteSync.excludedButton") : status;
+    const description = t("notice.prefix", { message: status });
     button.dataset.state = state;
     if (button.textContent !== label) button.setText(label);
     if (button.getAttribute("aria-label") !== description) {

@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- Show a persistent Obsidian notification after two consecutive full sync failures, with a link to the error details in Langdock Sync settings. A successful full sync clears the notification.
+- Exclude folders and their subfolders in Langdock Sync settings or from the file explorer's folder context menu. The next sync removes their managed copies from the assigned knowledge bases.
+- Show a struck-through sync button for excluded files. Open it to see which configuration or file property excludes the file.
+- Keep the latest 50 failed syncs in the settings log, including their times and error details.
+
+### Changed
+
+- Require a saved classification filter such as `classification = public` before syncing. Existing saved filters still apply. Without a classification filter, sync pauses and existing copies stay in Langdock.
+
+### Fixed
+
+- Recognize Langdock's HTTP 422 indexing failures and retry each failed file version once during automatic sync. Report HTTP 500 upload errors against the affected file and continue syncing other files.
+- Apply explicit filters for additional classifications such as `customer` and refresh the sync button in open files after changing a filter or classification.
+
 ## [0.3.1] - 2026-11-25
 
 ### Changed

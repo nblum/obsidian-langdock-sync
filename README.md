@@ -51,7 +51,7 @@ Existing folder selections keep their previous knowledge base when you upgrade. 
 
 The settings remember the names of assigned knowledge bases so you can see them offline. Select **Load knowledge bases** to refresh names after a rename.
 
-The default filter includes notes with the property `classification: public`. To try it, create `Knowledge/Launch notes.md` and paste this example in Obsidian’s **Source mode**. If the note already has Properties, add the fields to that section.
+Under **Manage properties**, add a filter such as `classification = public` to approve a classification for sync. To try it, create `Knowledge/Launch notes.md` and paste this example in Obsidian’s **Source mode**. If the note already has Properties, add the fields to that section.
 
 ```markdown
 ---
@@ -64,9 +64,9 @@ audience: team
 The new help center is available to all customers.
 ```
 
-The two valid classifications are `public` and `internal`. Each synced note needs a single classification, even if you remove all property filters.
+Each synced note needs a single approved classification. Approve additional values such as `customer` with their own filters. If you remove the last classification filter, sync pauses and existing copies stay in Langdock.
 
-![Manage folders with the Knowledge folder assigned to Product handbook, followed by the default public classification filter](assets/screenshots/filters.webp)
+![Manage folders with the Knowledge folder assigned to Product handbook, followed by an explicit public classification filter](assets/screenshots/filters.webp)
 
 ### Include attachments
 
@@ -96,19 +96,21 @@ The attachment must be in a selected folder and match the configured filters. Ot
 
 ### Sync an individual file
 
-Eligible files show a sync button in their header when opened in an Obsidian file view. When Classificator displays a classification badge in the header, the sync button appears next to it. Purple means **Not synced**, yellow means **Outdated**, and blue means **Synced**. Select the button to view the status and the upload time of the indexed copy, when available. Select **Sync now** to sync that file. To hide the button, turn off **Show sync button in files** in **Settings → Langdock Sync**.
+Files show a sync button in their header when opened in an Obsidian file view. When Classificator displays a classification badge, the sync button appears next to it. Purple means **Not synced**, yellow means **Outdated**, and blue means **Synced**. A struck-through button explains why a file is excluded. Select an eligible file’s button to view its status or sync that file. To hide the button, turn off **Show sync button in files** in **Settings → Langdock Sync**.
 
 ## Adjust what you share
 
-- **Filter by more properties.** Under **Manage properties**, add `classification = internal` and `audience = team` alongside the default `classification = public` to include both public and internal notes for the team. Values for the same property are alternatives. Each different property must match. A list property matches when any item has an allowed value.
+- **Filter by more properties.** Under **Manage properties**, add `classification = internal` and `audience = team` alongside `classification = public` to include both public and internal notes for the team. Values for the same property are alternatives. Each different property must match. A list property matches when any item has an allowed value.
+- **Exclude a folder.** Under **Excluded folders**, select a folder, or right-click it in the file explorer and choose **Exclude from Langdock Sync**. The exclusion applies to all subfolders, including those with their own knowledge base assignments. The next sync removes copies managed by Langdock Sync from the assigned knowledge bases.
 - **Exclude a file.** For a note, set `langdock_sync: false` in its Properties. For an attachment, remove its entry from `attachment-classifications` or give it a classification outside the sync selection. The next sync removes the managed copy from Langdock. Deleting a local file or changing the folder, extensions, or filters so it no longer qualifies also removes its managed copy. Files you uploaded separately remain in Langdock.
 - **Use one source vault per knowledge base.** A full sync reconciles all currently assigned knowledge bases. If you reassign a folder and both bases are still assigned, the full sync removes old copies once their replacements are indexed. A base with no folder assignment is outside the sync scope.
 
 ## Troubleshooting
 
+- **Review past sync failures.** Open **Sync log** in the Langdock Sync settings. It keeps the latest 50 failed runs with their time and error details, including after a successful sync or restart.
 - **The knowledge base is missing or read-only.** Check the **Editor** grant for the exact workspace API key saved in Obsidian, then reload the list. [Share a new knowledge base](#share-a-new-knowledge-base)
 - **A note is missing from the preview.** Check its folder, classification, and any extra filters. The preview lists changes, so an unchanged note that's already in Langdock may be absent.
-- **Langdock reports an indexing error.** Check the message in **Settings → Langdock Sync** and select **Sync now** to retry.
+- **Langdock reports an indexing error.** Automatic sync tries the same file version once more. If that attempt also fails, check **Settings → Langdock Sync** and select **Sync now** to retry. An earlier indexed copy stays searchable until Langdock indexes the replacement.
 
 ## Build locally
 

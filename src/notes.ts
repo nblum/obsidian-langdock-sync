@@ -1,7 +1,8 @@
 import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 import type { YAMLMap } from "yaml";
 import { LocalizedError } from "./i18n.ts";
-import { isVisiblePath } from "./config.ts";
+import type { Issue } from "./i18n.ts";
+import { isClassificationValue, isExcludedPath, isVisiblePath } from "./config.ts";
 import type { PropertyFilter } from "./config.ts";
 import { fileExtension, uploadFormat } from "./file-formats.ts";
 
@@ -12,8 +13,6 @@ const managedSuffix = /--obsidian-nblum-([a-f0-9]{32})-([a-f0-9]{32})\.[a-z0-9]+
 const metadataFilename = "_meta.md";
 const attachmentField = "attachment-classifications";
 const utf8 = new TextEncoder();
-
-export type Classification = "public" | "internal";
 
 export interface SyncFile {
   path: string;
@@ -79,18 +78,20 @@ function literalEntry(properties: YAMLMap, property: string) {
     && (key.tag === undefined || key.tag === stringTag));
 }
 
-function literalClassification(value: unknown): Classification | null {
+function literalClassification(value: unknown): string | null {
   if (!isScalar(value) || (value.tag !== undefined && value.tag !== stringTag)) return null;
-  return value.value === "public" || value.value === "internal" ? value.value : null;
+  const { value: label } = value;
+  return typeof label === "string" && isClassificationValue(label) ? label : null;
 }
 
-function allowedClassification(properties: YAMLMap, label: Classification | null, filters: readonly PropertyFilter[]): Classification | null {
-  if (label === null) return null;
+function allowedClassification(properties: YAMLMap, label: string, filters: readonly PropertyFilter[]): string | Issue {
   const optOut = properties.items.find(({ key }) => isScalar(key) && key.value === "langdock_sync");
   if (optOut) {
     const { key, value } = optOut;
-    if (!isScalar(key) || (key.tag !== undefined && key.tag !== stringTag) || !isScalar(value)) return null;
-    if (value.value === false || (typeof value.value === "string" && value.value.trim().toLowerCase() === "false")) return null;
+    if (!isScalar(key) || (key.tag !== undefined && key.tag !== stringTag) || !isScalar(value)
+      || value.value === false || (typeof value.value === "string" && value.value.trim().toLowerCase() === "false")) {
+      return { key: "errors.fileOptOut" };
+    }
   }
   const matched = new Set<string>();
   for (const { property, value } of filters) {
@@ -101,22 +102,30 @@ function allowedClassification(properties: YAMLMap, label: Classification | null
     const node = literalEntry(properties, property)?.value;
     if (isSeq(node) ? node.items.some((item) => scalarMatches(item, value)) : scalarMatches(node, value)) matched.add(property);
   }
-  return filters.every(({ property }) => matched.has(property)) ? label : null;
+  if (!matched.has("classification")) return { key: "errors.classificationExcluded", variables: { label } };
+  const mismatch = filters.find(({ property }) => !matched.has(property));
+  return mismatch ? { key: "errors.propertyFilterMismatch", variables: { property: mismatch.property } } : label;
 }
 
-export function classification(bytes: ArrayBuffer, filters: readonly PropertyFilter[] = []): Classification | null {
+function noteClassification(bytes: ArrayBuffer, filters: readonly PropertyFilter[]): string | Issue {
   const properties = frontmatter(bytes, "1.1");
-  if (!properties) return null;
-  return allowedClassification(properties, literalClassification(literalEntry(properties, "classification")?.value), filters);
+  const label = properties && literalClassification(literalEntry(properties, "classification")?.value);
+  return properties && label ? allowedClassification(properties, label, filters) : { key: "errors.classificationMissing" };
 }
 
-function attachmentClassification(path: string, properties: YAMLMap | null, filters: readonly PropertyFilter[]): Classification | null {
-  if (!properties) return null;
-  const entries = literalEntry(properties, attachmentField)?.value;
-  if (!isMap(entries) || (entries.tag !== undefined && entries.tag !== "tag:yaml.org,2002:map")
-    || !hasLiteralKeys(entries)) return null;
-  const label = literalClassification(literalEntry(entries, filename(path))?.value);
-  return allowedClassification(properties, label, filters);
+export function classification(bytes: ArrayBuffer, filters: readonly PropertyFilter[] = []): string | null {
+  const result = noteClassification(bytes, filters);
+  return typeof result === "string" ? result : null;
+}
+
+function attachmentClassification(path: string, properties: YAMLMap | null, filters: readonly PropertyFilter[]): string | Issue {
+  const entries = properties && literalEntry(properties, attachmentField)?.value;
+  if (properties && isMap(entries) && (entries.tag === undefined || entries.tag === "tag:yaml.org,2002:map")
+    && hasLiteralKeys(entries)) {
+    const label = literalClassification(literalEntry(entries, filename(path))?.value);
+    if (label) return allowedClassification(properties, label, filters);
+  }
+  return { key: "errors.attachmentClassificationMissing" };
 }
 
 async function digest(bytes: BufferSource): Promise<string> {
@@ -180,35 +189,57 @@ async function readAttachmentMetadata(storage: FileStorage, directory: string, f
   return entries.includes(metadataPath) ? frontmatter(await readBytes(storage, metadataPath), "1.2") : null;
 }
 
+export async function assessSyncFile(
+  storage: FileStorage,
+  path: string,
+  filters: readonly PropertyFilter[],
+  metadata?: YAMLMap | null,
+): Promise<{ file: SyncFile; bytes: ArrayBuffer } | Issue> {
+  const markdown = fileExtension(path) === "md";
+  if (!markdown) {
+    const directory = path.slice(0, Math.max(0, path.lastIndexOf("/")));
+    const properties = metadata === undefined ? await readAttachmentMetadata(storage, directory) : metadata;
+    const result = attachmentClassification(path, properties, filters);
+    if (typeof result !== "string") return result;
+  }
+  const bytes = await readBytes(storage, path);
+  if (markdown) {
+    if (!isCandidate(path)) return { key: "errors.fileTypeUnsupported" };
+    const result = noteClassification(bytes, filters);
+    if (typeof result !== "string") return result;
+  }
+  return { file: await describeFile(path, bytes), bytes };
+}
+
 export async function readSyncFile(
   storage: FileStorage,
   path: string,
   filters: readonly PropertyFilter[],
   metadata?: YAMLMap | null,
 ): Promise<{ file: SyncFile; bytes: ArrayBuffer } | null> {
-  const markdown = fileExtension(path) === "md";
-  if (!markdown) {
-    const directory = path.slice(0, Math.max(0, path.lastIndexOf("/")));
-    const properties = metadata === undefined ? await readAttachmentMetadata(storage, directory) : metadata;
-    if (attachmentClassification(path, properties, filters) === null) return null;
-  }
-  const bytes = await readBytes(storage, path);
-  const file = markdown ? await inspectNote(path, bytes, filters) : await describeFile(path, bytes);
-  return file ? { file, bytes } : null;
+  const result = await assessSyncFile(storage, path, filters, metadata);
+  return "key" in result ? null : result;
 }
 
 export async function inventory(
   storage: FileStorage,
   indexedPaths: readonly string[],
-  scope: { folders: readonly string[]; propertyFilters: readonly PropertyFilter[]; attachmentExtensions: string },
+  scope: {
+    folders: readonly string[];
+    excludedFolders?: readonly string[];
+    propertyFilters: readonly PropertyFilter[];
+    attachmentExtensions: string;
+  },
   assertCurrent: () => void,
 ): Promise<Map<string, SyncFile>> {
   const roots = scope.folders.includes("/") ? [""] : scope.folders.filter((folder) =>
     !scope.folders.some((other) => folder.startsWith(`${other}/`)));
   if (!roots.length) throw new IncompleteInventory("errors.folderRequired");
-  const pending = [...new Set(roots)];
+  const { excludedFolders = [] } = scope;
+  const excluded = (path: string) => isExcludedPath(path, excludedFolders);
+  const pending = [...new Set(roots.filter((root) => !excluded(root)))];
   const extensions = scope.attachmentExtensions.split(",");
-  const candidate = (path: string) => isCandidate(path, extensions);
+  const candidate = (path: string) => !excluded(path) && isCandidate(path, extensions);
   const indexed = new Set(indexedPaths);
   const paths = new Map<string, YAMLMap | null>();
   while (pending.length) {
@@ -234,7 +265,7 @@ export async function inventory(
       metadata = await readAttachmentMetadata(storage, directory, entries.files);
     }
     for (const path of candidates) paths.set(path, metadata);
-    pending.push(...entries.folders.filter(isVisiblePath));
+    pending.push(...entries.folders.filter((path) => isVisiblePath(path) && !excluded(path)));
   }
 
   if (indexedPaths.some((path) => candidate(path) && !paths.has(path)

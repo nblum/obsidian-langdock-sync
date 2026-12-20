@@ -1,14 +1,18 @@
 import { getLanguage, Notice, Plugin, requestUrl, TFolder } from "obsidian";
-import type { App, Command, Modal, TAbstractFile } from "obsidian";
-import { apiKeySecretId, emptyStatus, findFolderMapping, isLangdockId, isVisiblePath, readData } from "./config.ts";
-import type { Settings, SyncStatus } from "./config.ts";
+import type { App, Command, Menu, Modal, TAbstractFile } from "obsidian";
+import {
+  apiKeySecretId, emptyStatus, findFolderMapping, hasClassificationApproval, isLangdockId, isSyncFailure, isVisiblePath,
+  isWithinFolder, readData, syncLogLimit,
+} from "./config.ts";
+import type { Settings, SyncLogEntry, SyncLogRun, SyncStatus } from "./config.ts";
+import { fileExtension, uploadFormat } from "./file-formats.ts";
 import { AboutModal, IntroductionModal } from "./help.ts";
 import { createTranslator, formatIssue, issueFromError, resolveLanguage } from "./i18n.ts";
 import type { Issue, Language, LanguagePreference, TranslationKey } from "./i18n.ts";
 import { Langdock, SyncError } from "./langdock.ts";
 import type { Folder, ManagedFile } from "./langdock.ts";
 import { NoteSyncControls } from "./note-sync-controls.ts";
-import { IncompleteInventory, inventory, isCandidate, isFolderMetadata, readSyncFile } from "./notes.ts";
+import { assessSyncFile, IncompleteInventory, inventory, isCandidate, isFolderMetadata } from "./notes.ts";
 import type { SyncFile } from "./notes.ts";
 import { LangdockSettingTab, PreviewModal } from "./settings.ts";
 import { applyPlan, applyTargetPlans, planSingleFile, planSync, StaleRun } from "./sync.ts";
@@ -16,6 +20,7 @@ import type { TargetPlan } from "./sync.ts";
 
 const debounceMs = 1_200;
 const firstRetryMs = 30_000;
+const syncFailureNoticeThreshold = 2;
 
 function clearTargets(settings: Settings): Settings {
   return { ...settings, automatic: false, folderMappings: settings.folderMappings.map(({ path }) => ({ path, folderId: "" })) };
@@ -24,6 +29,7 @@ function clearTargets(settings: Settings): Settings {
 export default class LangdockSyncPlugin extends Plugin {
   config!: Settings;
   status: SyncStatus = emptyStatus;
+  syncLog: readonly SyncLogEntry[] = [];
   busy = false;
   languagePreference: LanguagePreference = "auto";
   translate = createTranslator("en");
@@ -34,6 +40,7 @@ export default class LangdockSyncPlugin extends Plugin {
   private helpDialog?: Modal;
   private previewDialog?: PreviewModal;
   private noteControls?: NoteSyncControls;
+  private syncFailureNotice?: Notice;
   private introductionSeen = false;
   private targetNames = new Map<string, string>();
   private tab?: LangdockSettingTab;
@@ -50,10 +57,11 @@ export default class LangdockSyncPlugin extends Plugin {
   private saveQueue = Promise.resolve();
 
   override async onload(): Promise<void> {
-    const { settings, status, targetNames, legacySecretId, language, introductionSeen, showNoteSyncButton } =
+    const { settings, status, syncLog, targetNames, legacySecretId, language, introductionSeen, showNoteSyncButton } =
       readData(await this.loadData() as unknown);
     this.config = settings;
     this.status = status;
+    this.syncLog = syncLog;
     this.targetNames = targetNames;
     this.introductionSeen = introductionSeen;
     this.showNoteSyncButton = showNoteSyncButton;
@@ -70,14 +78,22 @@ export default class LangdockSyncPlugin extends Plugin {
       if (this.stopped) return;
       this.ready = true;
       if (!this.introductionSeen) this.showIntroduction();
-      const { vault, workspace } = this.app;
+      this.refreshSyncFailureNotice();
+      const { metadataCache, vault, workspace } = this.app;
       const noteControls = new NoteSyncControls(this);
       this.noteControls = noteControls;
       this.registerEvent(workspace.on("file-open", () => noteControls.refresh(true)));
       this.registerEvent(workspace.on("layout-change", () => noteControls.refresh()));
+      this.registerEvent(workspace.on("active-leaf-change", () => noteControls.refresh()));
+      this.registerEvent(metadataCache.on("changed", () => noteControls.refresh()));
+      this.registerEvent(workspace.on("file-menu", (menu, file) => this.addFolderExclusionActions(menu, [file])));
+      this.registerEvent(workspace.on("files-menu", (menu, files) => this.addFolderExclusionActions(menu, files)));
       this.registerEvent(vault.on("create", (file) => this.onVaultChange(file)));
       this.registerEvent(vault.on("modify", (file) => this.onVaultChange(file)));
-      this.registerEvent(vault.on("rename", (file, oldPath) => this.onVaultChange(file, oldPath)));
+      this.registerEvent(vault.on("rename", (file, oldPath) => {
+        this.onVaultChange(file, oldPath);
+        if (file instanceof TFolder) this.moveFolderExclusions(oldPath, file.path);
+      }));
       this.registerEvent(vault.on("delete", (file) => this.onVaultChange(file)));
       this.registerDomEvent(window, "online", () => {
         this.schedule(0);
@@ -96,6 +112,7 @@ export default class LangdockSyncPlugin extends Plugin {
     this.helpDialog?.close();
     this.previewDialog?.close();
     this.noteControls?.dispose();
+    this.syncFailureNotice?.hide();
   }
 
   private addLocalizedCommand(id: string, key: TranslationKey, callback: () => void): void {
@@ -116,7 +133,7 @@ export default class LangdockSyncPlugin extends Plugin {
     });
   }
 
-  private async openSettings(): Promise<void> {
+  private async openSettings(showSyncStatus = false): Promise<void> {
     // Obsidian's settings controller is internal and can differ across versions.
     const { setting } = this.app as App & { setting?: {
       open?: () => Promise<void> | void;
@@ -127,6 +144,7 @@ export default class LangdockSyncPlugin extends Plugin {
     try {
       await setting.open();
       await setting.openTabById(this.manifest.id);
+      if (showSyncStatus) this.tab?.scrollToSyncStatus();
     } catch (error) {
       console.warn("Langdock Sync could not open its settings", error);
     }
@@ -148,6 +166,7 @@ export default class LangdockSyncPlugin extends Plugin {
     for (const [command, key] of this.localizedCommands) {
       command.name = `${this.manifest.name}: ${this.translate(key)}`;
     }
+    this.syncFailureNotice?.setMessage(this.syncFailureMessage());
   }
 
   async updateLanguage(preference: LanguagePreference): Promise<void> {
@@ -184,8 +203,84 @@ export default class LangdockSyncPlugin extends Plugin {
     return this.status.issues.length ? this.status.issues.map((issue) => formatIssue(this.translate, issue)).join("\n") : null;
   }
 
+  private recordSyncFailure(run: SyncLogRun, issues: readonly Issue[], completedAt = new Date().toISOString()): boolean {
+    const failures = issues.filter(isSyncFailure);
+    if (!failures.length) return false;
+    this.syncLog = [{ ...run, completedAt, issues: failures }, ...this.syncLog].slice(0, syncLogLimit);
+    this.tab?.renderSyncLog();
+    return true;
+  }
+
   notify(message: string): void {
     new Notice(this.translate("notice.prefix", { message }));
+  }
+
+  private syncFailureMessage(): DocumentFragment {
+    const t = this.translate;
+    return createFragment((fragment) => {
+      fragment.createEl("strong", {
+        cls: "langdock-sync-failure-notice-title",
+        text: t("notice.prefix", { message: t("notice.repeatedSyncFailure") }),
+        attr: { role: "alert" },
+      });
+      fragment.createEl("a", { text: t("notice.openSettings"), href: "#" })
+        .addEventListener("click", (event) => {
+          event.preventDefault();
+          event.stopPropagation();
+          void this.openSettings(true);
+        });
+    });
+  }
+
+  private refreshSyncFailureNotice(): void {
+    if (this.status.consecutiveFailures < syncFailureNoticeThreshold || !hasClassificationApproval(this.config.propertyFilters)) {
+      this.syncFailureNotice?.hide();
+      delete this.syncFailureNotice;
+    } else if (this.ready && !this.syncFailureNotice) {
+      // Keep one notice per failure streak, even if the user dismisses it.
+      this.syncFailureNotice = new Notice(this.syncFailureMessage(), 0);
+      this.syncFailureNotice.messageEl.addClass("langdock-sync-failure-notice");
+    }
+  }
+
+  private addFolderExclusionActions(menu: Menu, files: readonly TAbstractFile[]): void {
+    const folders = files.filter((file) => file instanceof TFolder && isVisiblePath(file.path)).map(({ path }) => path);
+    const { excludedFolders } = this.config;
+    const withoutExclusion = folders.filter((path) => !excludedFolders.includes(path));
+    const withExclusion = folders.filter((path) => excludedFolders.includes(path));
+    if (withoutExclusion.length) {
+      menu.addItem((item) => item.setTitle(this.translate("menu.excludeFolders")).setIcon("folder-x")
+        .onClick(() => this.changeFolderExclusions(withoutExclusion, true)));
+    }
+    if (withExclusion.length) {
+      menu.addItem((item) => item.setTitle(this.translate("menu.removeFolderExclusions")).setIcon("folder-check")
+        .onClick(() => this.changeFolderExclusions(withExclusion, false)));
+    }
+  }
+
+  changeFolderExclusions(paths: readonly string[], exclude: boolean): void {
+    const { excludedFolders } = this.config;
+    const updated = new Set(excludedFolders);
+    for (const path of paths) {
+      if (exclude) updated.add(path);
+      else updated.delete(path);
+    }
+    if (updated.size !== excludedFolders.length) this.saveFolderExclusions([...updated]);
+  }
+
+  private saveFolderExclusions(excludedFolders: string[]): void {
+    void this.updateSettings({ excludedFolders }).catch((error: unknown) => {
+      if (!this.stopped) this.notify(formatIssue(this.translate, issueFromError(error)));
+    });
+  }
+
+  private moveFolderExclusions(oldPath: string, newPath: string): void {
+    const { excludedFolders } = this.config;
+    const updated = excludedFolders.map((path) =>
+      isWithinFolder(path, oldPath) ? newPath + path.slice(oldPath.length) : path);
+    if (updated.some((path, index) => path !== excludedFolders[index])) {
+      this.saveFolderExclusions([...new Set(updated)]);
+    }
   }
 
   private onVaultChange(file: TAbstractFile, oldPath = file.path): void {
@@ -224,7 +319,7 @@ export default class LangdockSyncPlugin extends Plugin {
     return Boolean(this.storedKey());
   }
 
-  private canScheduleSync(settings: Settings): boolean {
+  private hasAssignedTargets(settings: Settings): boolean {
     return this.hasApiKey() && settings.folderMappings.length > 0
       && settings.folderMappings.every(({ folderId }) => isLangdockId(folderId));
   }
@@ -235,7 +330,7 @@ export default class LangdockSyncPlugin extends Plugin {
     if (key === this.storedKey()) return;
     this.status = emptyStatus;
     this.targetNames.clear();
-    await this.saveSettings(clearTargets(this.config));
+    await this.saveSettings(clearTargets(this.config)).finally(() => this.noteControls?.refresh(true));
     try {
       this.app.secretStorage.setSecret(apiKeySecretId, key);
     } catch {
@@ -250,21 +345,23 @@ export default class LangdockSyncPlugin extends Plugin {
       settings.automatic = false;
       this.status = emptyStatus;
     }
-    if (!this.canScheduleSync(settings)) settings.automatic = false;
-    if (settings.folderMappings === previous.folderMappings && settings.automatic === previous.automatic
+    if (!this.hasAssignedTargets(settings)) settings.automatic = false;
+    if (settings.folderMappings === previous.folderMappings && settings.excludedFolders === previous.excludedFolders
+      && settings.automatic === previous.automatic
       && settings.syncIntervalMinutes === previous.syncIntervalMinutes
       && settings.propertyFilters === previous.propertyFilters
       && settings.attachmentExtensions === previous.attachmentExtensions) return;
     try {
       await this.saveSettings(settings);
     } finally {
+      this.noteControls?.refresh(true);
       this.tab?.refreshSettings();
     }
   }
 
   private async saveSettings(settings: Settings): Promise<void> {
     this.config = settings;
-    this.noteControls?.refresh(true);
+    this.refreshSyncFailureNotice();
     this.retryDelay = firstRetryMs;
     this.automaticDue = false;
     this.clearTimer();
@@ -274,7 +371,6 @@ export default class LangdockSyncPlugin extends Plugin {
     } catch {
       if (this.config === settings) {
         this.config = { ...settings, automatic: false, syncIntervalMinutes: 0 };
-        this.noteControls?.refresh(true);
         this.clearSyncInterval();
         this.status = { ...this.status, issues: [{ key: "errors.settingsSave" }] };
         this.tab?.renderStatus();
@@ -295,6 +391,7 @@ export default class LangdockSyncPlugin extends Plugin {
     const data = {
       ...this.config,
       ...this.status,
+      syncLog: this.syncLog,
       targetNames,
       language: this.languagePreference,
       introductionSeen: this.introductionSeen,
@@ -318,7 +415,7 @@ export default class LangdockSyncPlugin extends Plugin {
   private startSyncInterval(): void {
     const { syncIntervalMinutes } = this.config;
     if (this.intervalTimer !== undefined || !this.ready || this.stopped || !syncIntervalMinutes
-      || !this.canScheduleSync(this.config)) return;
+      || !this.hasAssignedTargets(this.config) || !hasClassificationApproval(this.config.propertyFilters)) return;
     this.intervalTimer = window.setInterval(() => {
       if (this.timer !== undefined || this.automaticJob || this.manualJob) return;
       this.runAutomaticSync();
@@ -326,7 +423,7 @@ export default class LangdockSyncPlugin extends Plugin {
   }
 
   private schedule(delay: number): void {
-    if (!this.ready || this.stopped || !this.config.automatic) return;
+    if (!this.ready || this.stopped || !this.config.automatic || !hasClassificationApproval(this.config.propertyFilters)) return;
     this.clearTimer();
     this.timer = window.setTimeout(() => {
       this.timer = undefined;
@@ -428,12 +525,22 @@ export default class LangdockSyncPlugin extends Plugin {
     return { client, assertCurrent };
   }
 
-  async readEligibleFile(path: string, settings: Settings): Promise<{ file: SyncFile; folderId: string } | null> {
+  async checkFileEligibility(path: string, settings: Settings): Promise<{ file: SyncFile; folderId: string } | Issue> {
+    const excludedFolder = settings.excludedFolders.find((folder) => isWithinFolder(path, folder));
+    if (excludedFolder) return { key: "errors.folderExcluded", variables: { folder: excludedFolder } };
     const mapping = findFolderMapping(path, settings.folderMappings);
-    if (!mapping || !isLangdockId(mapping.folderId) || !isCandidate(path, settings.attachmentExtensions.split(","))
-      || !this.app.vault.getFileByPath(path)) return null;
-    const result = await readSyncFile(this.app.vault.adapter, path, settings.propertyFilters);
-    return result ? { file: result.file, folderId: mapping.folderId } : null;
+    if (!mapping) return { key: "errors.folderUnconfigured" };
+    if (!isLangdockId(mapping.folderId)) return { key: "errors.targetRequired" };
+    if (!this.app.vault.getFileByPath(path)) return { key: "errors.readFile", variables: { path } };
+    if (!isCandidate(path, settings.attachmentExtensions.split(","))) {
+      const extension = fileExtension(path);
+      return isVisiblePath(path) && extension !== "md" && uploadFormat(path)
+        ? { key: "errors.attachmentDisabled", variables: { extension } } : { key: "errors.fileTypeUnsupported" };
+    }
+    const result = await assessSyncFile(this.app.vault.adapter, path, settings.propertyFilters);
+    if ("key" in result) return result;
+    if (!this.hasApiKey()) return { key: "errors.keyMissing" };
+    return { file: result.file, folderId: mapping.folderId };
   }
 
   async readManagedFiles(settings: Settings, folderId: string): Promise<ManagedFile[]> {
@@ -448,15 +555,28 @@ export default class LangdockSyncPlugin extends Plugin {
   async syncFile(path: string): Promise<Issue | undefined> {
     const settings = this.config;
     return this.enqueue(async () => {
-      const { client, assertCurrent } = this.startRun(settings);
-      const routed = await this.readEligibleFile(path, settings);
-      if (!routed) throw new SyncError("errors.noteIneligible");
-      const { file, folderId } = routed;
-      assertCurrent();
-      const remote = await client.managedFiles(folderId);
-      const plan = planSingleFile(file, remote);
-      const report = await applyPlan(plan, this.app.vault.adapter, client, { ...settings, folderId }, true, assertCurrent);
-      return report.issues[0];
+      let issues: Issue[] = [];
+      try {
+        const { client, assertCurrent } = this.startRun(settings);
+        const routed = await this.checkFileEligibility(path, settings);
+        if ("key" in routed) return routed;
+        const { file, folderId } = routed;
+        assertCurrent();
+        const remote = await client.managedFiles(folderId);
+        const plan = planSingleFile(file, remote);
+        const report = await applyPlan(plan, this.app.vault.adapter, client, { ...settings, folderId }, true, assertCurrent);
+        issues = report.issues;
+        return issues[0];
+      } catch (error) {
+        issues = [issueFromError(error)];
+        throw error;
+      } finally {
+        if (!this.stopped && this.config === settings && this.recordSyncFailure({ kind: "file", path }, issues)) {
+          await this.persist().catch(() => {
+            if (!this.stopped) this.notify(this.translate("errors.statusSave"));
+          });
+        }
+      }
     });
   }
 
@@ -467,12 +587,13 @@ export default class LangdockSyncPlugin extends Plugin {
   }> {
     const { client, assertCurrent } = this.startRun(settings);
     if (settings.folderMappings.some(({ folderId }) => !isLangdockId(folderId))) throw new SyncError("errors.targetRequired");
+    if (!hasClassificationApproval(settings.propertyFilters)) throw new SyncError("errors.classificationRequired");
     const { vault } = this.app;
     const scope = { ...settings, folders: settings.folderMappings.map(({ path }) => path) };
     const files = await inventory(vault.adapter, vault.getFiles().map(({ path }) => path), scope, assertCurrent);
     const byTarget = new Map(settings.folderMappings.map(({ folderId }) => [folderId, new Map<string, SyncFile>()]));
     for (const [hash, file] of files) {
-      const mapping = findFolderMapping(file.path, settings.folderMappings);
+      const mapping = findFolderMapping(file.path, settings.folderMappings, settings.excludedFolders);
       const targetFiles = mapping && byTarget.get(mapping.folderId);
       if (!targetFiles) throw new StaleRun();
       targetFiles.set(hash, file);
@@ -537,15 +658,22 @@ export default class LangdockSyncPlugin extends Plugin {
 
       try {
         if (this.stopped || this.config !== settings) return;
+        const previousFailures = this.status.consecutiveFailures;
+        const completedAt = new Date().toISOString();
+        const failed = this.recordSyncFailure({ kind: manual ? "manual" : "automatic" }, issues, completedAt);
         this.status = {
-          lastSuccess: issues.length ? this.status.lastSuccess : new Date().toISOString(),
+          lastSuccess: issues.length ? this.status.lastSuccess : completedAt,
           issues,
+          consecutiveFailures: issues.length ? previousFailures + Number(failed) : 0,
         };
+        this.refreshSyncFailureNotice();
         await this.persist();
         if (this.stopped || this.config !== settings) return;
         if (retry) this.retrySoon();
         else this.retryDelay = firstRetryMs;
-        if (manual) this.notify(this.translate(issues.length ? "status.syncFailed" : "status.syncSuccess"));
+        if (manual && !this.syncFailureNotice?.messageEl.isConnected) {
+          this.notify(this.translate(issues.length ? "status.syncFailed" : "status.syncSuccess"));
+        }
       } catch {
         if (!this.stopped && this.config === settings) {
           this.status = { ...this.status, issues: [{ key: "errors.statusSave" }] };

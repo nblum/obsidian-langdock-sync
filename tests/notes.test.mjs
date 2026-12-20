@@ -1,16 +1,23 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { findFolderMapping, readData } from "../src/config.ts";
+import { SyncError } from "../src/langdock.ts";
 import { classification, inspectNote, IncompleteInventory, inventory, managedName } from "../src/notes.ts";
 import { applyPlan, applyTargetPlans, planSync, StaleRun } from "../src/sync.ts";
 
 const bytes = (text) => new TextEncoder().encode(text).buffer;
 const note = (fields) => bytes(`---\n${fields}\n---\nMarkdown\n`);
-const fullVault = { folders: ["/"], propertyFilters: [], attachmentExtensions: "" };
+const publicApproval = { property: "classification", value: "public" };
+const fullVault = { folders: ["/"], propertyFilters: [publicApproval], attachmentExtensions: "" };
 
 test("accepts literal Obsidian classifications and rejects ambiguous or opted-out frontmatter", () => {
-  assert.equal(classification(note("classification: public")), "public");
-  assert.equal(classification(note('classification: "internal"\nlangdock_sync: true')), "internal");
+  assert.equal(classification(note("classification: public"), [publicApproval]), "public");
+  assert.equal(classification(note('classification: "internal"\nlangdock_sync: true'), [
+    { property: "classification", value: "internal" },
+  ]), "internal");
+  assert.equal(classification(note("classification: public")), null);
+  assert.equal(classification(note("classification: internal")), null);
+  assert.equal(classification(note("classification: public\naudience: team"), [{ property: "audience", value: "team" }]), null);
 
   const excluded = [
     "classification: PUBLIC",
@@ -28,15 +35,15 @@ test("accepts literal Obsidian classifications and rejects ambiguous or opted-ou
     "classification: public\nlangdock_sync: true\nlangdock_sync: false",
     "classification: public\nother: [unterminated",
   ];
-  for (const fields of excluded) assert.equal(classification(note(fields)), null, fields);
-  assert.equal(classification(bytes("Body\n---\nclassification: public\n---")), null);
-  assert.equal(classification(bytes("---\nclassification: public")), null);
-  assert.equal(classification(new Uint8Array([0xff, 0xfe]).buffer), null);
+  for (const fields of excluded) assert.equal(classification(note(fields), [publicApproval]), null, fields);
+  assert.equal(classification(bytes("Body\n---\nclassification: public\n---"), [publicApproval]), null);
+  assert.equal(classification(bytes("---\nclassification: public"), [publicApproval]), null);
+  assert.equal(classification(new Uint8Array([0xff, 0xfe]).buffer, [publicApproval]), null);
 });
 
 test("matches the Python path and byte hashes for UTF-8 BOM, CRLF and non-ASCII paths", async () => {
   const content = bytes("\uFEFF---\r\nclassification: public\r\n---\r\nGrüße\r\n");
-  const inspected = await inspectNote("Ordner/Öffentlich.md", content);
+  const inspected = await inspectNote("Ordner/Öffentlich.md", content, [publicApproval]);
   assert.deepEqual(inspected, {
     path: "Ordner/Öffentlich.md",
     pathHash: "c10da1025d2b19965c8e26feb819f716",
@@ -50,7 +57,7 @@ test("matches the Python path and byte hashes for UTF-8 BOM, CRLF and non-ASCII 
   assert.equal(managedName(`${inspected.uploadName}\n`), null);
   assert.equal(managedName("Manual.md"), null);
   const title = "a".repeat(139);
-  const long = await inspectNote(`${title}ä.md`, content);
+  const long = await inspectNote(`${title}ä.md`, content, [publicApproval]);
   assert.ok(long.uploadName.startsWith(`${title}--obsidian-nblum-`));
 });
 
@@ -64,22 +71,23 @@ test("rejects an incomplete local inventory before planning any writes", async (
 });
 
 test("rechecks the exact upload bytes if the note changed after building the plan", async () => {
-  const local = await inspectNote("Note.md", note("classification: public"));
+  const local = await inspectNote("Note.md", note("classification: public"), [publicApproval]);
   const plan = planSync(new Map([[local.pathHash, local]]), []);
   let uploads = 0;
   const storage = { readBinary: async () => note("classification: confidential") };
   const client = { upload: async () => { uploads++; } };
-  await assert.rejects(applyPlan(plan, storage, client, { folderId: "writer", propertyFilters: [] }, false, () => {}), StaleRun);
+  await assert.rejects(applyPlan(plan, storage, client, { ...fullVault, folderId: "writer" }, false, () => {}), StaleRun);
   assert.equal(uploads, 0);
 });
 
-test("defaults to public and requires a local folder before enabling automatic sync", () => {
+test("leaves classification approvals empty by default and requires a local folder for automatic sync", () => {
   const defaults = readData({ folderId: "writer", automatic: true }).settings;
   assert.deepEqual(defaults.folderMappings, []);
   assert.equal(defaults.automatic, false);
   assert.equal(defaults.attachmentExtensions, "");
-  assert.deepEqual(defaults.propertyFilters, [{ property: "classification", value: "public" }]);
+  assert.deepEqual(defaults.propertyFilters, []);
   assert.deepEqual(readData({ folders: ["/"], propertyFilters: [] }).settings.propertyFilters, []);
+  assert.deepEqual(readData({ propertyFilters: [publicApproval] }).settings.propertyFilters, [publicApproval]);
 });
 
 test("migrates the previous target for all selected folders, without expanding their scope", () => {
@@ -114,7 +122,7 @@ test("routes files to the nearest configured ancestor regardless of mapping orde
 
 test("keeps the managed copy in the old target until the destination is indexed", async () => {
   const data = note("classification: public");
-  const file = await inspectNote("Docs/Note.md", data);
+  const file = await inspectNote("Docs/Note.md", data, [publicApproval]);
   const local = new Map([[file.pathHash, file]]);
   const oldCopy = { ...file, id: "old", name: file.uploadName, status: "SYNCED" };
   const storage = { readBinary: async () => data };
@@ -141,6 +149,67 @@ test("keeps the managed copy in the old target until the destination is indexed"
   assert.deepEqual(actions.slice(2), [["index", "new-target"], ["delete", "old-target", "old"]]);
 });
 
+test("retries an index failure once for the exact version and allows a manual retry", async () => {
+  const data = note("classification: public");
+  const file = await inspectNote("Docs/Note.md", data, [publicApproval]);
+  const local = new Map([[file.pathHash, file]]);
+  const previous = await inspectNote(file.path, note("classification: public\ntitle: Previous version"), [publicApproval]);
+  const files = [{ ...previous, id: "previous", name: previous.uploadName, status: "SYNCED" }];
+  const storage = { readBinary: async () => data };
+  let uploads = 0;
+  const client = {
+    upload: async () => {
+      const id = `attempt-${++uploads}`;
+      files.push({ ...file, id, name: file.uploadName, status: "EXTRACTION_FAILED" });
+      return id;
+    },
+    status: async () => "EXTRACTION_FAILED",
+    delete: async () => assert.fail("Indexing has not succeeded"),
+  };
+  const run = (manual = false) => applyPlan(planSync(local, files), storage, client,
+    { ...fullVault, folderId: "writer" }, manual, () => {});
+
+  assert.equal((await run()).retry, true);
+  assert.equal((await run()).retry, false);
+  const repeated = await run();
+  assert.equal(repeated.retry, false);
+  assert.equal(repeated.issues[0]?.variables?.status, "EXTRACTION_FAILED");
+  assert.equal(uploads, 2);
+  assert.equal((await run(true)).retry, false);
+  assert.equal(uploads, 3);
+});
+
+test("reports a POST 500 per file and adopts the accepted upload on the next pass", async () => {
+  const data = note("classification: public");
+  const first = await inspectNote("First.md", data, [publicApproval]);
+  const second = await inspectNote("Second.md", data, [publicApproval]);
+  const local = new Map([[first.pathHash, first], [second.pathHash, second]]);
+  const files = [];
+  const uploads = [];
+  const checks = [];
+  const storage = { readBinary: async () => data };
+  const client = {
+    upload: async (_target, name) => {
+      const file = name === first.uploadName ? first : second;
+      const id = file.path;
+      uploads.push(id);
+      files.push({ ...file, id, name, status: id === first.path ? "UPLOADED" : "SYNCED" });
+      if (id === first.path) throw new SyncError("errors.http", true, { method: "POST", status: 500 });
+      return id;
+    },
+    status: async (_target, id) => { checks.push(id); return "SYNCED"; },
+  };
+  const run = () => applyPlan(planSync(local, files), storage, client,
+    { ...fullVault, folderId: "writer" }, false, () => {});
+  const partial = await run();
+  assert.equal(partial.retry, true);
+  assert.deepEqual(partial.issues, [{ key: "errors.http", variables: { method: "POST", status: 500 }, path: first.path }]);
+  assert.deepEqual(checks, [second.path]);
+  assert.deepEqual(await run(), { retry: false, issues: [] });
+  assert.deepEqual(uploads, [first.path, second.path]);
+  assert.deepEqual(checks, [second.path, first.path]);
+});
+
 test("property filters allow alternatives within a property and require all selected properties", () => {
   const filters = [
     { property: "classification", value: "public" },
@@ -151,6 +220,11 @@ test("property filters allow alternatives within a property and require all sele
   assert.equal(classification(note("classification: public\naudience: public"), filters), null);
   assert.equal(classification(note("classification: confidential\naudience: team"), filters), null);
   assert.equal(classification(note("classification: public\naudience: team\nlangdock_sync: false"), filters), null);
+  const customer = note("classification: customer\naudience: team");
+  assert.equal(classification(customer), null);
+  assert.equal(classification(customer, filters), null);
+  assert.equal(classification(customer, [...filters, { property: "classification", value: "customer" }]), "customer");
+  assert.equal(classification(note("classification: unclassified"), [{ property: "classification", value: "unclassified" }]), null);
 });
 
 test("inventories only selected folder trees, including subfolders and excluding similar prefixes", async () => {

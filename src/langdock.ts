@@ -78,22 +78,25 @@ export class Langdock {
     }
 
     if (method === "DELETE" && (response.status === 404 || response.status === 204)) return null;
-    if (response.status < 200 || response.status >= 300) {
+    const successful = response.status >= 200 && response.status < 300;
+    const failedAttachmentResponse = attachmentDetail && response.status === 422;
+    if (!successful && !failedAttachmentResponse) {
       const status = response.status;
       const retry = status === 408 || status === 429 || status >= 500;
       throw new SyncError("errors.http", retry, { method, status });
     }
 
-    let payload: Record<string, unknown> | null;
+    let payload: Record<string, unknown> | null = null;
     try {
       payload = record(response.json as unknown);
     } catch {
-      throw invalidResponse();
+      if (!failedAttachmentResponse) throw invalidResponse();
     }
-    if (payload?.status === "success") return payload.result;
     if (attachmentDetail && payload?.status === "error" && isFailed(record(payload.result)?.syncStatus)) {
       return payload.result;
     }
+    if (failedAttachmentResponse) throw new SyncError("errors.http", false, { method, status: response.status });
+    if (payload?.status === "success") return payload.result;
     throw invalidResponse();
   }
 
